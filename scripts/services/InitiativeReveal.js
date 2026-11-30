@@ -4,7 +4,7 @@ import { isForward } from "../helpers/turn-events.js";
 import {
   INITIATIVE_SHOWN_FLAG,
   combatantsOfSpeaker,
-  rollOrigin,
+  rollReach,
   rolledInOf,
   withRolledIn,
   forgetShownInitiative,
@@ -17,6 +17,7 @@ import {
 import { IDENTITY_REVEALED_FLAG, concealModeOf } from "../helpers/identity-reveal.js";
 import { shouldSkipTurn } from "../helpers/visibility-rules.js";
 import { virtualFlagOf } from "../helpers/virtual-positions.js";
+import { wrapMethod } from "../helpers/wrap-method.js";
 import { projectCombatant } from "./project-combat.js";
 import TurnAutomation from "./TurnAutomation.js";
 
@@ -32,6 +33,10 @@ export default class InitiativeReveal {
   static #rolling = new Map();
   /** Prototypes already wrapped, so the base class and a system's class are each wrapped once. */
   static #wrapped = new WeakSet();
+  /** Whether libWrapper refused a wrapper, so a roll under way may not be the message's own (rollReach). */
+  static #refused = false;
+  /** Whether the refused one is the class that rolls, so its rolls are not followed at all (rollReach). */
+  static #untracked = false;
 
   /**
    * A real turn change, on every client (CombatWatcher); only the active GM
@@ -63,7 +68,6 @@ export default class InitiativeReveal {
       forgetShownInitiative(changes, combatant.getFlag(MODULE_ID, INITIATIVE_SHOWN_FLAG), combatant.initiative);
     });
     Hooks.on("preUpdateCombat", (combat, changes) => forgetShownOnReset(changes));
-    InitiativeReveal.#wrapCombat(foundry.documents.Combat?.prototype, { mark: true });
     Hooks.on("preCreateChatMessage", (message) => InitiativeReveal.#onRollMessage(message));
     Hooks.on("renderCombatTracker", (application, element) => InitiativeReveal.#maskTracker(application, element));
     // The world setting reaches every client: the tracker is drawn again with or without the mask.
@@ -73,15 +77,22 @@ export default class InitiativeReveal {
   }
 
   /**
-   * Once every system has set its combat class (ready): a system that rolls
-   * its own way before calling core (PF2e creates its creatures' messages
-   * first) gets its class's roll wrapped too.
+   * Wraps the roll once every system has set its combat class and other
+   * modules have set up theirs (ready): one that replaces the method directly
+   * at setup would be reported by libWrapper as a conflict with a wrapper
+   * already registered (SC Venaerys's Initiative, on core's class). A system
+   * that rolls its own way before calling core (PF2e creates its creatures'
+   * messages first) gets its class's roll wrapped too.
    */
   static start() {
+    const core = InitiativeReveal.#wrapCombat(foundry.documents.Combat?.prototype, "foundry.documents.Combat", { mark: true });
     const systemClass = globalThis.CONFIG?.Combat?.documentClass;
-    if (systemClass && systemClass.prototype !== foundry.documents.Combat?.prototype) {
-      InitiativeReveal.#wrapCombat(systemClass.prototype, { mark: false });
-    }
+    const system = systemClass && systemClass.prototype !== foundry.documents.Combat?.prototype
+      ? InitiativeReveal.#wrapCombat(systemClass.prototype, "CONFIG.Combat.documentClass", { mark: false })
+      : null;
+    InitiativeReveal.#refused = core === false || system === false;
+    // A system class without a roll of its own inherits core's.
+    InitiativeReveal.#untracked = (system ?? core) === false;
   }
 
   /**
@@ -92,17 +103,23 @@ export default class InitiativeReveal {
    * which covers systems that call `super` first (dnd5e). Every wrapper also
    * notes the combat as rolling, for messages a system creates before calling
    * core (PF2e). Only a class's own method is wrapped, once; nothing else of
-   * the roll changes.
+   * the roll changes. `classPath` is where the class is found from the global
+   * scope (wrapMethod). Returns whether it was wrapped, null when there was
+   * nothing to wrap.
    */
-  static #wrapCombat(prototype, { mark }) {
-    if (!prototype || InitiativeReveal.#wrapped.has(prototype)) return;
+  static #wrapCombat(prototype, classPath, { mark }) {
+    if (!prototype || InitiativeReveal.#wrapped.has(prototype)) return null;
     InitiativeReveal.#wrapped.add(prototype);
-    const rollInitiative = Object.hasOwn(prototype, "rollInitiative") ? prototype.rollInitiative : null;
-    if (typeof rollInitiative !== "function") return;
-    prototype.rollInitiative = async function rollInitiativeInItsCombat(ids, options = {}) {
-      const own = mark ? { ...options, messageOptions: withRolledIn(options?.messageOptions, this.id) } : options;
-      return InitiativeReveal.#during(InitiativeReveal.#rolling, this.id, () => rollInitiative.call(this, ids, own));
-    };
+    if (!Object.hasOwn(prototype, "rollInitiative") || typeof prototype.rollInitiative !== "function") return null;
+    return wrapMethod({
+      prototype,
+      name: "rollInitiative",
+      target: `${classPath}.prototype.rollInitiative`,
+      wrapper: async function rollInitiativeInItsCombat(rollInitiative, ids, options = {}) {
+        const own = mark ? { ...options, messageOptions: withRolledIn(options?.messageOptions, this.id) } : options;
+        return InitiativeReveal.#during(InitiativeReveal.#rolling, this.id, () => rollInitiative(ids, own));
+      },
+    });
   }
 
   /** Runs `work` with `key` counted in `registry` until it settles. */
@@ -128,7 +145,8 @@ export default class InitiativeReveal {
    * (rollOrigin). A message that does not say (a system rolling outside
    * `Combat#rollInitiative`, PF2e from a sheet or a hero-point reroll) hides
    * again only through a new number, never by a guess: a repeated number is
-   * one players already know.
+   * one players already know. rollReach has what changes when libWrapper
+   * refused a wrapper.
    */
   static #onRollMessage(message) {
     if (!isInitiativeRollMessage(message.flags)) return;
@@ -137,14 +155,14 @@ export default class InitiativeReveal {
       const combatants = InitiativeReveal.#speakerIn(combat, message.speaker);
       if (combatants.length) found.set(combat.id, combatants);
     }
-    const origin = rollOrigin({
+    const { forget, conceal } = rollReach({
       rolledIn: rolledInOf(message.flags),
       rolling: [...InitiativeReveal.#rolling.keys()],
       candidates: [...found.keys()],
+      refused: InitiativeReveal.#refused,
+      untracked: InitiativeReveal.#untracked,
     });
-    const rolledHere = origin.flatMap((id) => found.get(id) ?? []);
-    const rolled = rolledHere.length ? rolledHere : [...found.values()].flat();
-    for (const combatant of rolledHere) {
+    for (const combatant of forget.flatMap((id) => found.get(id))) {
       if (combatant.getFlag(MODULE_ID, INITIATIVE_SHOWN_FLAG) === undefined || combatant.getFlag(MODULE_ID, INITIATIVE_SHOWN_FLAG) === null) continue;
       combatant.setFlag(MODULE_ID, INITIATIVE_SHOWN_FLAG, null)
         .catch((error) => console.error(`${MODULE_ID} | could not hide a rerolled initiative`, error));
@@ -153,7 +171,7 @@ export default class InitiativeReveal {
       hideEnemyInitiative: getSetting(SETTINGS.hideEnemyInitiative),
       concealEnemyIdentity: concealModeOf(getSetting(SETTINGS.concealEnemyIdentity)) !== "off",
       whisper: message.whisper,
-      rolled: rolled.map((combatant) => ({
+      rolled: conceal.flatMap((id) => found.get(id)).map((combatant) => ({
         disposition: combatant.token?.disposition ?? DISPOSITION.NEUTRAL,
         virtual: virtualFlagOf(combatant) !== null,
         revealed: Boolean(combatant.getFlag(MODULE_ID, IDENTITY_REVEALED_FLAG)),

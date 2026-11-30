@@ -160,3 +160,23 @@ export function rollOrigin({ rolledIn, rolling, candidates }) {
   if (rolledIn) return [rolledIn];
   return candidates.filter((id) => rolling.includes(id));
 }
+
+/**
+ * Which of the combats holding an initiative roll message's token (ids) it
+ * reaches: `forget`, those whose shown number hides again, and `conceal`,
+ * those whose combatants decide whether players may see the message. Normally
+ * both are the known origin, and `conceal` is every candidate when there is
+ * none. After libWrapper refused a wrapper (`refused`), a roll under way may
+ * not be this message's own, so only a message that names its combat is taken
+ * at its word for `conceal`. While the class that rolls is still wrapped, its
+ * rolls under way are enough for `forget`; when that one was refused
+ * (`untracked`), a repeated number may be any candidate's, and all of them
+ * forget it.
+ */
+export function rollReach({ rolledIn, rolling, candidates, refused = false, untracked = false }) {
+  const origin = rollOrigin({ rolledIn, rolling, candidates }).filter((id) => candidates.includes(id));
+  return {
+    forget: untracked && !rolledIn ? candidates : origin,
+    conceal: (refused && !rolledIn) || !origin.length ? candidates : origin,
+  };
+}
